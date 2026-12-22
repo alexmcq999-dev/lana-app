@@ -104,7 +104,7 @@ function example() {
 let S, route = 'today', day = today(), bad = false;
 const load = () => { try { const r = JSON.parse(localStorage.getItem(KEY)); return r && r.v ? { ...blank(), ...r } : null; } catch { return null; } };
 const save = () => {
-  try { localStorage.setItem(KEY, JSON.stringify(S)); bad = false; }
+  try { localStorage.setItem(KEY, JSON.stringify(S)); bad = false; pushSoon(); }
   catch { if (!bad && !DEMO) toast('Не получается сохранить. Проверь свободное место на телефоне'); bad = true; }
 };
 let dbp;
@@ -348,7 +348,7 @@ const V = {
 
   settings() {
     return hero('', 'Настройки', '') + `<section class="pad"><div class="f"><label for="nm">Как к тебе обращаться</label><input id="nm" value="${esc(S.name)}" maxlength="30" autocomplete="off"></div>
-      <h2 style="margin-top:28px">Напоминания</h2><p class="note" style="margin:6px 0 12px">Приложение соберёт файл с расписанием: БАДы, тренировки, упражнения, записи, визиты и важные дела. Открой его в Календаре, и айфон будет напоминать сам. Удобно выбрать отдельный календарь «${esc(S.name || 'Моё')}»: перед обновлением его можно удалить целиком.</p><button class="btn" data-act="ics">Собрать напоминания</button>
+      ${pushBox()}<h2 style="margin-top:28px">${PURL ? 'Календарь' : 'Напоминания'}</h2>${PU.on ? '<p class="note" style="margin-top:6px">Нужен, только если не хочешь пользоваться уведомлениями: вместе они будут напоминать дважды.</p>' : ''}<p class="note" style="margin:6px 0 12px">Приложение соберёт файл с расписанием: БАДы, тренировки, упражнения, записи, визиты и важные дела. Открой его в Календаре, и айфон будет напоминать сам. Удобно выбрать отдельный календарь «${esc(S.name || 'Моё')}»: перед обновлением его можно удалить целиком.</p><button class="btn" data-act="ics">Собрать файл для Календаря</button>
       <h2 style="margin-top:28px">Резервная копия</h2><p class="note" style="margin:6px 0 12px">${S.backup ? 'Последняя: ' + dm(S.backup) + '. ' : ''}В копии всё, включая результаты анализов. Сохраняй её в «Файлы» или iCloud Drive и никому не пересылай.</p><button class="btn" data-act="backup">Сохранить копию</button><button class="btn line" data-act="pick">Восстановить из копии</button><input type="file" id="imp" accept=".json,application/json" hidden>
       <h2 style="margin-top:28px">Звук таймера</h2><div class="chips" style="margin-top:10px"><button data-act="sound" data-v="1" aria-pressed="${S.sound}">Включён</button><button data-act="sound" data-v="" aria-pressed="${!S.sound}">Выключен</button></div>
       <h2 style="margin-top:28px">Данные</h2><p class="note" style="margin:6px 0 4px">Хранятся только на этом телефоне и никуда не отправляются.</p>${S.demo ? '<button class="btn" style="margin-top:12px" data-act="wipe">Убрать примеры и начать</button>' : `<button class="del" style="margin-top:4px" data-act="wipe">${wiping ? 'Точно стереть? Нажми ещё раз' : 'Стереть все данные'}</button>${DEMO ? '<button class="link" data-act="demo">Вернуть примеры</button>' : ''}`}</section>`;
@@ -588,6 +588,79 @@ function calendar() {
   return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Lana//RU', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:' + E(S.name || 'Моё'), ...out, 'END:VCALENDAR'].map(fold).join('\r\n') + '\r\n';
 }
 
+/* ---------- push-уведомления ----------
+   На сервер уходит только время. Тексты лежат в памяти телефона, их читает sw.js. */
+const PURL = DEMO ? '' : String(window.LANA_PUSH || '').replace(/\/+$/, ''), PKEY = 'lana.push';
+const canPush = () => !!PURL && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+let PU = {}, pushT, pushBusy = false;
+try { PU = JSON.parse(localStorage.getItem(PKEY)) || {}; } catch { /* начнём заново */ }
+const savePU = () => { try { localStorage.setItem(PKEY, JSON.stringify(PU)); } catch { /* не критично */ } };
+function reminders() {
+  const t0 = Date.now(), t = today(), out = [];
+  const at = (d, tm, shift = 0) => { const [h, m] = tm.split(':').map(Number), x = dt(d); x.setHours(h, m + shift, 0, 0); return x.getTime(); };
+  const add = (ms, id, title, body, go) => { if (ms > t0 - 3 * 36e5 && out.length < 800) { const m = Math.floor(ms / 60000); out.push({ t: m, id: id + '-' + m, title, body, go }); } };
+  for (let i = 0; i < 45; i++) {
+    const d = plus(t, i), g = {};
+    for (const s of S.supps) if ((s.from || S.start) <= d && (!s.until || s.until >= d)) for (const tm of s.times) if (!isDone('s|' + s.id + '|' + tm, d)) (g[tm] ??= []).push(s);
+    for (const [tm, l] of Object.entries(g)) {
+      const body = l.map((s) => s.name + ': ' + amount(s) + (s.how ? ', ' + s.how.toLowerCase() : '')).join('\n');
+      add(at(d, tm), 's' + d + tm, 'Пора принять', body, 'today');
+      if (PU.again) add(at(d, tm, 30), 's' + d + tm, 'Ещё не отмечено', body, 'today');
+    }
+    for (const [k, l] of [['g', S.gym], ['r', S.routines]]) for (const x of l) if (x.time && x.days.includes(wd(d)) && !isDone(k + '|' + x.id, d)) {
+      if (k === 'g') add(at(d, x.time, -60), k + x.id + d, x.name, 'Тренировка в ' + x.time, 'gym/' + x.id);
+      else add(at(d, x.time), k + x.id + d, x.name, 'Время для упражнений', 'play/' + x.id);
+    }
+  }
+  for (const [go, l] of [['beauty', S.beauty], ['med', S.med]]) for (const x of l) if (!x.arch && !x.on && x.date >= t && x.date <= plus(t, 60)) {
+    const more = [x.master, x.place, x.note].filter(Boolean).join('. ');
+    add(at(plus(x.date, -1), x.time && x.time < '20:00' && x.time > '09:00' ? x.time : '12:00'), go + x.id, x.name, 'Завтра' + (x.time ? ' в ' + x.time : '') + (more ? '. ' + more : ''), go);
+    add(x.time ? at(x.date, x.time, -120) : at(x.date, '10:00'), go + x.id + 'd', x.name, 'Сегодня' + (x.time ? ' в ' + x.time : '') + (more ? '. ' + more : ''), go);
+  }
+  for (const x of S.imp) if (!x.arch && !x.on && x.date && x.date <= plus(t, 60)) {
+    if (x.date >= t) { add(at(plus(x.date, -1), '12:00'), 'i' + x.id, x.name, 'Срок завтра', 'tasks'); add(at(x.date, '10:00'), 'i' + x.id, x.name, 'Срок сегодня', 'tasks'); }
+    for (let i = 0; i < 7; i++) if (plus(t, i) > x.date && plus(t, i) <= plus(x.date, 3)) add(at(plus(t, i), '10:00'), 'i' + x.id, x.name, 'Срок прошёл, но дело ещё не отмечено', 'tasks');
+  }
+  return out;
+}
+const pushKeep = (l) => new Promise((ok, no) => { const r = indexedDB.open('lana-push', 1); r.onupgradeneeded = () => r.result.createObjectStore('k'); r.onerror = () => no(r.error); r.onsuccess = () => { const d = r.result, t = d.transaction('k', 'readwrite'); t.objectStore('k').put(l, 'list'); t.oncomplete = () => { d.close(); ok(); }; t.onerror = () => { d.close(); no(t.error); }; }; });
+async function call(path, body, keep) {
+  const c = new AbortController(), tm = setTimeout(() => c.abort(), 12000);
+  try { const r = await fetch(PURL + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: c.signal, keepalive: !!keep } : { signal: c.signal }); const j = await r.json(); if (!r.ok) throw Error(j.error || r.status); return j; }
+  finally { clearTimeout(tm); }
+}
+async function pushSub() {
+  const reg = await navigator.serviceWorker.ready, key = (await call('/key')).key;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && PU.key && PU.key !== key) { await sub.unsubscribe(); sub = null; }
+  sub ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)) });
+  PU.key = key; PU.sub = sub.toJSON();
+}
+async function pushSync(keep) {
+  clearTimeout(pushT); pushT = 0;
+  if (!PU.on || !S || !canPush()) return;
+  if (pushBusy) { pushSoon(); return; }
+  pushBusy = true;
+  try {
+    const l = reminders(); await pushKeep(l);
+    if (!keep && (Notification.permission !== 'granted' || !(await (await navigator.serviceWorker.ready).pushManager.getSubscription()))) await pushSub();
+    await call('/sync', { id: PU.id, sub: PU.sub, times: [...new Set(l.map((x) => x.t))].filter((m) => m * 60000 > Date.now()) }, keep);
+    PU.last = Date.now(); PU.err = '';
+  } catch (e) { PU.err = String(e.message || e); }
+  pushBusy = false; savePU();
+}
+function pushSoon() { if (PU.on) { clearTimeout(pushT); pushT = setTimeout(pushSync, 1200); } }
+function pushBox() {
+  if (!PURL) return '';
+  if (!canPush()) return '<h2 style="margin-top:28px">Уведомления</h2><p class="note" style="margin:6px 0 0">Включаются только в приложении, открытом с иконки на экране «Домой».</p>';
+  const denied = Notification.permission === 'denied', l = PU.last && new Date(PU.last);
+  return `<h2 style="margin-top:28px">Уведомления</h2>${PU.on && !denied
+    ? `<p class="note" style="margin:6px 0 12px">Включены. ${PU.err ? 'Последние изменения пока не дошли до сервера, попробую при следующем открытии. Если повторяется, включи VPN на минуту.' : l ? 'Расписание обновлено ' + near(iso(l)) + ' в ' + p2(l.getHours()) + ':' + p2(l.getMinutes()) + '.' : ''} Заглядывай в приложение хотя бы раз в месяц, чтобы расписание не закончилось.</p>
+      <div class="l note" style="margin-bottom:6px">Если БАД не отмечен, напомнить ещё раз через 30 минут</div><div class="chips" style="margin-bottom:12px"><button data-act="again" data-v="1" aria-pressed="${!!PU.again}">Да</button><button data-act="again" data-v="" aria-pressed="${!PU.again}">Нет</button></div>
+      <button class="btn" data-act="pushtest">Прислать проверочное</button><button class="btn line" data-act="pushoff">Выключить</button>`
+    : `<p class="note" style="margin:6px 0 12px">${denied ? 'Уведомления запрещены. Открой Настройки айфона → Уведомления → Лана и разреши их, потом вернись сюда.' : 'Приложение само напомнит про БАДы, тренировки, записи, врачей и важные дела. На сервер уходит только время, без названий.'}</p><button class="btn" data-act="pushon">Включить уведомления</button>`}`;
+}
+
 /* ---------- нажатия ---------- */
 const ACT = {
   tick(b) { const key = b.dataset.key, d = b.dataset.d || today(), y = scrollY; mark(key, d); commit(); scrollTo(0, y); $(`.chk[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true }); },
@@ -619,6 +692,22 @@ const ACT = {
   close() { $('#sheet').close(); }, del,
   undo() { $('#toast').classList.remove('on'); undo && undo(); },
   ics() { const c = calendar(); if (c) give(new File([c], 'lana-reminders.ics', { type: 'text/calendar' })); },
+  async pushon(b) {
+    b.disabled = true; b.textContent = 'Включаю…';
+    try {
+      const p = await Notification.requestPermission();
+      if (p === 'granted') {
+        PU.id ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, '0')).join('');
+        await pushSub(); PU.on = true; await pushSync();
+        if (PU.err) { PU.on = false; throw Error(PU.err); }
+        toast('Уведомления включены'); await call('/test', { id: PU.id }).catch(() => {});
+      }
+    } catch (e) { PU.on = false; toast('Не получилось связаться с сервером. Проверь интернет или включи VPN и попробуй ещё раз'); }
+    savePU(); if (route === 'settings') render();
+  },
+  async pushtest(b) { b.disabled = true; await pushSync(); try { if (PU.err) throw 0; await call('/test', { id: PU.id }); toast('Отправлено. Придёт через несколько секунд'); } catch { toast('Не отправилось. Проверь интернет или включи VPN'); } if (route === 'settings') render(); },
+  async pushoff() { PU.on = false; savePU(); render(); toast('Уведомления выключены'); try { const s = await (await navigator.serviceWorker.ready).pushManager.getSubscription(); await s?.unsubscribe(); } catch { /* уже выключены */ } call('/off', { id: PU.id }).catch(() => {}); },
+  again(b) { PU.again = !!b.dataset.v; savePU(); pushSoon(); render(); },
   backup, pick() { $('#imp').click(); },
   sound(b) { S.sound = !!b.dataset.v; commit(); if (S.sound) { audio(); beep(); } },
   wipe() { if (!S.demo && !wiping) { wiping = true; render(); return; } const name = S.name; for (const r of S.results) if (r.file) fdel(r.file).catch(() => {}); S = blank(); S.name = name; wiping = false; save(); go('today'); toast('Готово, можно заполнять'); },
@@ -658,7 +747,9 @@ $('#sheet').addEventListener('close', () => { F = null; });
 /* ---------- запуск ---------- */
 let seen = today();
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden || !S) return;
+  if (!S) return;
+  if (document.hidden) { if (pushT) pushSync(true); return; }
+  pushSoon();
   if (P.run) wake(true);
   if (seen !== today()) { seen = today(); day = seen; roll(); save(); if (!$('#sheet').open && !P.run) render(); }
 });
@@ -682,5 +773,6 @@ if (ios && !app && !DEMO) {
   $('#peek').addEventListener('click', boot);
 } else boot();
 
+if (!DEMO && 'serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { if (S && e.data && e.data.go) { if ($('#sheet').open) $('#sheet').close(); go(e.data.go); } });
 if (!DEMO && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }
